@@ -2,6 +2,16 @@
 
 All notable changes to Joe's Foundry Stuff are documented here. Versioning is date-based and SemVer-valid, so segments carry no leading zeros (`YYYY.M.D`, e.g. `2026.11.5`; a `-N` suffix is added for a second build on the same day). Headings follow Keep a Changelog format, `## [YYYY.M.D] - YYYY-MM-DD` (the bracketed version plus a zero-padded ISO date), and the release tag must match the bracketed version.
 
+## [2026.11.29] - 2026-11-29
+
+### Changed
+
+- **Connection Logger** - each line now shows the full date and time (in UTC) and the address the player used to connect. A "logger started" line also appears each time someone loads the world, so you can tell who the logger was watching.
+
+### Fixed
+
+- **Connection Logger** - drops are now held until they've been saved to the log, even through a page reload (when reconnecting at the same address in the same browser). Before, entries could go missing if the GM was offline or had dropped at the same moment.
+
 ## [2026.11.18] - 2026-11-18
 
 ### Added

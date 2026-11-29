@@ -94,9 +94,20 @@ Hooks.once("ready", async () => {
 	========================================================================== */
 	if (enableErrorLogs) {
 
+		// Noise we never want in the journal; the notification still shows in the UI.
+		const IGNORE_PATTERNS = [
+			/lacks permission to delete Item/i,
+			/ChatMessage "[^"]+" does not exist/i
+		];
+		const isIgnored = (message) => {
+			const msg = typeof message === "string" ? message : String(message ?? "");
+			return IGNORE_PATTERNS.some(re => re.test(msg));
+		};
+
 		const captureAndWrite = (originalFunc, type) => {
 			return function (message, ...args) {
-				Promise.resolve(writeToJournal(type, message)).catch(err => DL(`error-logger writeToJournal failed: ${err}`));
+				if (!isIgnored(message))
+					Promise.resolve(writeToJournal(type, message)).catch(err => DL(`error-logger writeToJournal failed: ${err}`));
 				return originalFunc.call(this, message, ...args);
 			};
 		};
@@ -195,8 +206,13 @@ Hooks.once("ready", async () => {
 		const CONN_PAGE = "Connection Log";
 		const s = game.socket;
 
-		// Every client's lines funnel through the primary GM, so one shared page
-		// stays chronological and read-modify-write never clobbers a simultaneous blip.
+		const QUEUE_KEY = `jfs.connQueue.${game.world.id}.${game.user.id}`;
+		const QUEUE_MAX = 500;	// unsent entries kept per client
+		const SEEN_MAX = 1000;	// saved entry ids remembered for duplicate checks
+		const RETRY_MS = 15000;
+
+		// Every client's lines funnel through the primary GM, so read-modify-write
+		// never clobbers a simultaneous blip. Late deliveries can land out of order.
 		const isWriter = () => game.user === game.users.activeGM;
 
 		// Read live, not cached: socket.io rebuilds the engine on every reconnect.
@@ -204,62 +220,100 @@ Hooks.once("ready", async () => {
 			try { return game.socket.io.engine.transport.name; } catch { return "?"; }
 		};
 
+		// Unsent entries, kept in localStorage to survive a reload.
+		let memoryQueue = [];
+		const loadQueue = () => {
+			try { return JSON.parse(localStorage.getItem(QUEUE_KEY)) ?? []; } catch { return memoryQueue; }
+		};
+		const saveQueue = (entries) => {
+			memoryQueue = entries.slice(-QUEUE_MAX);
+			try { localStorage.setItem(QUEUE_KEY, JSON.stringify(memoryQueue)); }
+			catch (err) { DL(2, `connection-logger: queue not persisted: ${err}`); }
+		};
+		const addEntry = (message) => {
+			const line = `[${new Date().toISOString()}] ${game.user.name}: ${message} host=${window.location.host}`;
+			saveQueue([...loadQueue(), { id: foundry.utils.randomID(), line }]);
+		};
+		const dropEntries = (ids) => saveQueue(loadQueue().filter(e => !ids.includes(e.id)));
+
 		// GM-side serialized append to the single shared "Connection Log" page.
+		// Resolves true once every entry is on the page.
 		let writeChain = Promise.resolve();
-		const appendConnLog = async (text) => {
+		const appendConnLog = async (entries) => {
 			let journal = game.journal.find(j => j.name === JOURNAL_NAME);
 			if (!journal) journal = await ensureErrorJournal();
-			if (!journal) return;
+			if (!journal) return false;
 			let page = journal.pages.find(p => p.name === CONN_PAGE);
 			if (!page) {
 				page = (await journal.createEmbeddedDocuments("JournalEntryPage",
 					[{ name: CONN_PAGE, type: "text", text: { content: "" } }]))[0];
 			}
+			const seen = page.getFlag("joes-foundry-stuff", "connIds") ?? [];
+			const fresh = entries.filter(e => !seen.includes(e.id));
+			if (!fresh.length) return true;
 			const prev = (page.text?.content || "").replace(/^<pre>/, "").replace(/<\/pre>$/, "");
-			await page.update({ "text.content": `<pre>${prev}\n${text}</pre>` });
-		};
-		const enqueueWrite = (text) => {
-			writeChain = writeChain.then(() => appendConnLog(text))
-				.catch(err => DL(`connection-logger write failed: ${err}`));
-			return writeChain;
-		};
-
-		// Primary GM receives relayed lines from other clients and writes them.
-		if (game.user.isGM) {
-			game.socket.on(SOCKET_NS, (data) => {
-				if (data?.action === "jfsConnLog" && typeof data.text === "string" && isWriter()) {
-					enqueueWrite(data.text);
-				}
+			// Text and ids in one update, so neither saves without the other
+			const saved = await page.update({
+				"text.content": `<pre>${prev}\n${fresh.map(e => e.line).join("\n")}</pre>`,
+				"flags.joes-foundry-stuff.connIds": [...seen, ...fresh.map(e => e.id)].slice(-SEEN_MAX)
 			});
-		}
-
-		// Socket drops cannot be written while down; buffer then flush on reconnect.
-		const queue = [];
-		let downAt = 0;
-		const flushConn = () => {
-			if (!queue.length) return;
-			const text = queue.splice(0, queue.length).join("\n");
-			if (isWriter()) enqueueWrite(text);
-			else game.socket.emit(SOCKET_NS, { action: "jfsConnLog", text });
+			return !!saved;
 		};
+		const enqueueWrite = (entries) => {
+			const result = writeChain.then(() => appendConnLog(entries))
+				.catch(err => { DL(`connection-logger write failed: ${err}`); return false; });
+			writeChain = result;
+			return result;
+		};
+
+		// Entries stay queued until written here or acknowledged by the primary GM.
+		const flushConn = async () => {
+			const entries = loadQueue();
+			if (!entries.length || !s?.connected) return;
+			if (isWriter()) {
+				if (await enqueueWrite(entries)) dropEntries(entries.map(e => e.id));
+			}
+			else if (game.users.activeGM) game.socket.emit(SOCKET_NS, { action: "jfsConnLog", userId: game.user.id, entries });
+		};
+
+		game.socket.on(SOCKET_NS, async (data) => {
+			// Primary GM: write relayed entries, then acknowledge
+			if (data?.action === "jfsConnLog" && Array.isArray(data.entries) && isWriter()) {
+				if (await enqueueWrite(data.entries))
+					game.socket.emit(SOCKET_NS, { action: "jfsConnAck", userId: data.userId, ids: data.entries.map(e => e.id) });
+			}
+			// Sender: the broadcast reaches everyone, so match on user
+			else if (data?.action === "jfsConnAck" && data.userId === game.user.id && Array.isArray(data.ids)) {
+				dropEntries(data.ids);
+			}
+		});
+
+		let downAt = 0;
 
 		if (s) {
 			// reason is socket.io's taxonomy: ping timeout | transport close | transport error | io server/client disconnect
 			s.on("disconnect", (reason) => {
 				downAt = Date.now();
-				queue.push(`[${new Date().toLocaleTimeString()}] ${game.user.name}: DISCONNECT reason="${reason}" transport=${transportName()}`);
+				addEntry(`DISCONNECT reason="${reason}" transport=${transportName()}`);
 			});
 
 			// Manager "reconnect" fires only on re-connections, not the initial connect.
 			s.io?.on?.("reconnect", (attempt) => {
 				const downMs = downAt ? Date.now() - downAt : 0;
-				queue.push(`[${new Date().toLocaleTimeString()}] ${game.user.name}: RECONNECTED after ${attempt} attempt(s) · down ${downMs}ms · transport=${transportName()}`);
+				addEntry(`RECONNECTED after ${attempt} attempt(s) · down ${downMs}ms · transport=${transportName()}`);
 				flushConn();
 			});
 
 			s.io?.on?.("reconnect_error", (err) => {
-				queue.push(`    ${game.user.name}: reconnect_error "${err?.message ?? err}"`);
+				addEntry(`reconnect_error "${err?.message ?? err}" transport=${transportName()}`);
 			});
+
+			// Retry anything unacknowledged, e.g. no GM online or GM mid-reconnect
+			setInterval(flushConn, RETRY_MS);
+
+			// One per page load, shows the logger was running
+			addEntry(`LOGGER STARTED transport=${transportName()}`);
+			flushConn();
 
 			DL(`connection-logger: armed (transport=${transportName()}, writer=${isWriter()})`);
 		} else {
