@@ -2,6 +2,12 @@
 
 All notable changes to Joe's Foundry Stuff are documented here. Versioning is date-based and SemVer-valid, so segments carry no leading zeros (`YYYY.M.D`, e.g. `2026.11.5`; a `-N` suffix is added for a second build on the same day). Headings follow Keep a Changelog format, `## [YYYY.M.D] - YYYY-MM-DD` (the bracketed version plus a zero-padded ISO date), and the release tag must match the bracketed version.
 
+## [2027.1.1] - 2027-01-01
+
+### Added
+
+- **Timers** - the GM can now pause and resume a timer (such as the Hero Points Timer) from the Timer Manager. A paused timer holds its remaining time and shows as paused in the player window until resumed.
+
 ## [2026.11.29] - 2026-11-29
 
 ### Changed

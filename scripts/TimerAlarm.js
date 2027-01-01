@@ -41,6 +41,11 @@ function generateTimerId() {
 	return `timer-${crypto.randomUUID?.() || Math.floor(Math.random() * 1e9)}`;
 }
 
+// Milliseconds left; a paused timer holds its remaining time
+function timerRemaining(timer, now = Date.now()) {
+	return timer.paused ? timer.pausedRemaining : timer.endTime - now;
+}
+
 // On ready, restore timers and setup socket listeners
 Hooks.once("ready", () => {
 	const mod = game.modules.get(moduleName);
@@ -56,7 +61,7 @@ Hooks.once("ready", () => {
 	// Schedule timeouts for existing timers that haven't expired yet
 	for (const [id, timer] of Object.entries(timers)) {
 		const now = Date.now();
-		if (timer.endTime > now) {
+		if (!timer.paused && timer.endTime > now) {
 			setTimeout(() => onTimerEnd(id), timer.endTime - now);
 		}
 	}
@@ -84,7 +89,7 @@ Hooks.once("ready", () => {
 		const timers = game.settings.get(moduleName, settingKey) || {};
 		const now = Date.now();
 
-		const hasVisibleTimers = Object.values(timers).some(t => t.endTime > now && (game.user.isGM || t.showToPlayers));
+		const hasVisibleTimers = Object.values(timers).some(t => timerRemaining(t, now) > 0 && (game.user.isGM || t.showToPlayers));
 		if (hasVisibleTimers) {
 			ta_openPlayerTimerWindow();
 		}
@@ -139,7 +144,7 @@ async function onTimerEnd(id) {
 	DL("TimerAlarm.js | onTimerEnd() called for timer ID:", id);
 	const timers = game.settings.get(moduleName, settingKey) || {};
 	const timer = timers[id];
-	if (!timer || timer.endTime > Date.now()) return;
+	if (!timer || timer.paused || timer.endTime > Date.now()) return;
 
 	// Only show dialog if this user created it
 	if (timer.createdBy !== game.user.id) return;
@@ -377,7 +382,7 @@ class TA_TimerManagerApp extends foundry.applications.api.ApplicationV2 {
 
 				const timers = game.settings.get(moduleName, settingKey) || {};
 				const now = Date.now();
-				const hasVisible = Object.values(timers).some(t => t.endTime > now && t.showToPlayers);
+				const hasVisible = Object.values(timers).some(t => timerRemaining(t, now) > 0 && t.showToPlayers);
 
 				if (!hasVisible) {
 					ui.notifications.warn("No active timers are marked 'Show to Players'.");
@@ -418,7 +423,7 @@ class TA_TimerManagerApp extends foundry.applications.api.ApplicationV2 {
 
 		const timers = Object.values(game.settings.get(moduleName, settingKey) || {})
 			// show all timers (including expired) so GM can clean them up
-			.sort((a, b) => a.endTime - b.endTime);
+			.sort((a, b) => timerRemaining(a, now) - timerRemaining(b, now));
 
 		const listEl = root.querySelector("[data-ta-list]");
 		if (!listEl) return;
@@ -429,7 +434,7 @@ class TA_TimerManagerApp extends foundry.applications.api.ApplicationV2 {
 		}
 
 		listEl.innerHTML = timers.map(t => {
-			const remainingRaw = t.endTime - now;
+			const remainingRaw = timerRemaining(t, now);
 			const ended = remainingRaw <= 0;
 
 			const totalSeconds = Math.max(0, Math.floor(remainingRaw / 1000));
@@ -443,6 +448,7 @@ class TA_TimerManagerApp extends foundry.applications.api.ApplicationV2 {
 						<strong>${t.title}</strong>
 						${t.showToPlayers === false ? `<span style="opacity:0.75; font-size:0.9em;"> (GM only)</span>` : ``}
 						${ended ? `<span style="opacity:0.85; font-size:0.9em;"> (ENDED)</span>` : ``}
+						${t.paused ? `<span style="opacity:0.85; font-size:0.9em;"> (PAUSED)</span>` : ``}
 					</div>
 
 					<div style="white-space:nowrap;">
@@ -450,6 +456,11 @@ class TA_TimerManagerApp extends foundry.applications.api.ApplicationV2 {
 					</div>
 
 					<div style="display:flex; gap:8px; align-items:center;">
+						${ended ? `` : `<button type="button" data-ta-pause="${t.id}" title="${t.paused ? "Resume Timer" : "Pause Timer"}"
+							style="background:none; border:none; cursor:pointer; font-size:1.1em; color:#fc6;">
+							<i class="fas ${t.paused ? "fa-play" : "fa-pause"}"></i>
+						</button>`}
+
 						<button type="button" data-ta-toggle="${t.id}" title="${t.showToPlayers === false ? "Show players" : "Hide from players"}"
 							style="background:none; border:none; cursor:pointer; font-size:1.1em; color:${t.showToPlayers === false ? "#aaa" : "#8f8"};">
 							<i class="fas fa-users"></i>
@@ -468,6 +479,33 @@ class TA_TimerManagerApp extends foundry.applications.api.ApplicationV2 {
 				</div>
 			`;
 		}).join("");
+
+		// Pause or resume; a paused timer keeps its remaining time
+		listEl.querySelectorAll("button[data-ta-pause]").forEach(btn => {
+			btn.addEventListener("click", async () => {
+				const id = btn.getAttribute("data-ta-pause");
+				const timersObj = game.settings.get(moduleName, settingKey) || {};
+				const t = timersObj[id];
+				if (!t) return;
+
+				const nowMs = Date.now();
+				if (t.paused) {
+					t.endTime = nowMs + t.pausedRemaining;
+					t.paused = false;
+					setTimeout(() => onTimerEnd(id), t.pausedRemaining);
+					delete t.pausedRemaining;
+				} else {
+					t.pausedRemaining = Math.max(0, t.endTime - nowMs);
+					t.paused = true;
+				}
+				await game.settings.set(moduleName, settingKey, timersObj);
+
+				game.socket.emit(`module.${moduleName}`, { action: "taPlayerTimersRefresh" });
+				if (TA_PLAYER_WINDOW?.rendered) TA_PLAYER_WINDOW._taUpdate();
+
+				this._taUpdate();
+			});
+		});
 
 		// Delete timer (active or expired)
 		listEl.querySelectorAll("button[data-ta-cancel]").forEach(btn => {
@@ -492,7 +530,7 @@ class TA_TimerManagerApp extends foundry.applications.api.ApplicationV2 {
 				const t = timersObj[id];
 				if (!t) return;
 
-				const remaining = Math.max(0, t.endTime - Date.now());
+				const remaining = Math.max(0, timerRemaining(t));
 				const mins = Math.floor(remaining / 60000).toString().padStart(2, "0");
 				const secs = Math.floor((remaining % 60000) / 1000).toString().padStart(2, "0");
 
@@ -695,7 +733,7 @@ class TA_PlayerTimerWindowApp extends foundry.applications.api.ApplicationV2 {
 		const all = Object.values(game.settings.get(moduleName, settingKey) || {});
 		const visible = all
 			.filter(t => game.user.isGM || t.showToPlayers)
-			.sort((a, b) => a.endTime - b.endTime);
+			.sort((a, b) => timerRemaining(a, now) - timerRemaining(b, now));
 
 		const listEl = root.querySelector("[data-ta-list]");
 		if (!listEl) return;
@@ -709,7 +747,7 @@ class TA_PlayerTimerWindowApp extends foundry.applications.api.ApplicationV2 {
 		listEl.style.paddingRight = "34px";
 
 		listEl.innerHTML = visible.map((t, idx) => {
-			const remaining = t.endTime - now;
+			const remaining = timerRemaining(t, now);
 			const ended = remaining <= 0;
 
 			const totalSeconds = Math.max(0, Math.floor(remaining / 1000));
@@ -729,7 +767,7 @@ class TA_PlayerTimerWindowApp extends foundry.applications.api.ApplicationV2 {
 					"
 				>
 					<div style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
-						<strong>${t.title}</strong>
+						<strong>${t.title}</strong>${t.paused ? ` <span style="opacity:0.75; font-size:0.9em;">(paused)</span>` : ``}
 					</div>
 					<div style="white-space:nowrap;">
 						${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}
@@ -757,7 +795,7 @@ export function getRemainingTime() {
 
 	return Object.values(timers)
 		.map(timer => {
-			const remaining = timer.endTime - now;
+			const remaining = timerRemaining(timer, now);
 			return {
 				id: timer.id,
 				title: timer.title,
